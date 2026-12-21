@@ -47,6 +47,7 @@ chmod +x ~/.local/bin/devhost
 Install Caddy's local root CA once so browsers trust `*.localhost` certs:
 
 ```sh
+devhost app 3000   # trust needs a running instance, so add a route first
 devhost trust
 ```
 
@@ -57,6 +58,7 @@ devhost                      # list active routes
 devhost app 3000             # map https://app.localhost -> localhost:3000
 devhost sub.app 5173         # nested subdomains work too
 devhost api 127.0.0.1:8080   # explicit host:port upstream
+devhost add start 4000       # use `add` for names that clash with a command
 devhost rm api               # remove a route and reload Caddy
 devhost start                # start Caddy with saved routes
 devhost stop                 # stop Caddy
@@ -64,6 +66,9 @@ devhost trust                # trust Caddy's local root CA (one-time)
 ```
 
 Re-running `devhost app 4000` updates the existing route in place.
+
+The upstream can be a port, `host:port`, `[ipv6]:port`, or any of those
+prefixed with `http://` or `https://`.
 
 ## Configuration
 
@@ -73,6 +78,21 @@ them:
 
 ```sh
 export DEVHOST_DIR=~/.devhost
+```
+
+devhost runs its own Caddy instance with its admin API on `localhost:2099`, so
+it never touches another Caddy you run (which uses `localhost:2019` by
+default). Set `DEVHOST_ADMIN` to use a different address.
+
+Upgrading from a version before this change? That version used the default
+admin address, so stop its instance once with `caddy stop`, then run
+`devhost start`.
+
+## Development
+
+```sh
+tests/test.sh                          # runs against a fake caddy
+REAL_CADDY=$(command -v caddy) tests/test.sh   # also validates the Caddyfile
 ```
 
 ## Node / Python / CLI trust

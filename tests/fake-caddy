@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Stand-in for caddy in tests. Records each call in $FAKE_DIR/calls and keeps
+# "running" state in $FAKE_DIR/running. FAKE_RELOAD_ERROR / FAKE_START_ERROR
+# make those commands fail with the given message.
+set -euo pipefail
+echo "$*" >>"$FAKE_DIR/calls"
+case "$1" in
+    reload)
+        if [ -n "${FAKE_RELOAD_ERROR:-}" ]; then
+            echo "{\"level\":\"error\",\"msg\":\"$FAKE_RELOAD_ERROR\"}" >&2
+            exit 1
+        fi
+        if [ ! -f "$FAKE_DIR/running" ]; then
+            echo '{"level":"error","msg":"dial tcp [::1]:2099: connect: connection refused"}' >&2
+            exit 1
+        fi
+        ;;
+    start)
+        if [ -n "${FAKE_START_ERROR:-}" ]; then
+            echo "{\"level\":\"error\",\"msg\":\"$FAKE_START_ERROR\"}" >&2
+            exit 1
+        fi
+        touch "$FAKE_DIR/running"
+        ;;
+    stop)
+        [ -f "$FAKE_DIR/running" ] || exit 1
+        rm -f "$FAKE_DIR/running"
+        ;;
+    trust) echo "trusted" ;;
+esac
