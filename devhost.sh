@@ -10,11 +10,17 @@
 #   devhost start                start Caddy with saved routes
 #   devhost stop                 stop Caddy
 #   devhost trust                trust Caddy's local root CA (one-time)
+#   devhost untrust              remove that trust again
+#   devhost ca                   print the root CA certificate's path
+#   devhost env                  print CA variables for Node, Python, curl...
+#                                  eval "$(devhost env)"
 set -euo pipefail
 
 state="${DEVHOST_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/devhost}"
 routes="$state/routes"
 caddyfile="$state/Caddyfile"
+log="$state/caddy.log"
+trusted="$state/trusted" # checksum of the root CA last trusted
 # devhost runs its own Caddy instance on its own admin address, so it never
 # reconfigures or stops a Caddy that something else is running.
 admin="${DEVHOST_ADMIN:-localhost:2099}"
@@ -60,11 +66,15 @@ normalize_target() {
     fi
 }
 
+globals() {
+    printf '{\n\tadmin %s\n\tskip_install_trust\n\tpki {\n\t\tca local\n\t}\n}\n' "$admin"
+}
+
 render() {
     local host target
     mkdir -p "$state"
     {
-        printf '{\n\tadmin %s\n\tskip_install_trust\n}\n' "$admin"
+        globals
         if [ -f "$routes" ]; then
             while read -r host target; do
                 [ -n "$host" ] || continue
@@ -76,6 +86,15 @@ render() {
 
 stop_caddy() {
     caddy stop --address "$admin" >/dev/null 2>&1 || true
+}
+
+start_caddy() {
+    # The background process caddy start leaves behind inherits its output,
+    # so capturing that with $(...) would wait forever: log to a file instead.
+    if ! caddy start --config "$1" --adapter caddyfile >"$log" 2>&1; then
+        caddy_errors "$(cat "$log")"
+        die "failed to start caddy (log: $log)"
+    fi
 }
 
 sync_caddy() {
@@ -94,10 +113,110 @@ sync_caddy() {
         caddy_errors "$out"
         die "failed to reload caddy"
     fi
-    if ! out=$(caddy start --config "$caddyfile" --adapter caddyfile 2>&1); then
-        caddy_errors "$out"
-        die "failed to start caddy"
+    start_caddy "$caddyfile"
+}
+
+# Run "$@" while devhost's Caddy is up, so its CA exists and the admin API
+# can serve it. With no routes, a temporary instance without sites is used:
+# it binds no ports besides the admin API.
+with_caddy() {
+    need_caddy
+    if [ -s "$routes" ]; then
+        sync_caddy
+        "$@"
+        return
     fi
+    mkdir -p "$state"
+    globals >"$state/.Caddyfile.ca"
+    start_caddy "$state/.Caddyfile.ca"
+    trap 'stop_caddy; rm -f "$state/.Caddyfile.ca"' EXIT
+    "$@"
+}
+
+root_cert() {
+    local dir
+    dir=$(caddy environ | sed -n 's/^caddy\.AppDataDir=//p')
+    [ -n "$dir" ] || die "could not find caddy's data directory"
+    printf '%s/pki/authorities/local/root.crt\n' "$dir"
+}
+
+wait_ca() {
+    local root i
+    root=$(root_cert)
+    for ((i = 0; i < 50; i++)); do
+        [ -s "$root" ] && return
+        sleep 0.1
+    done
+    die "caddy did not create its root CA at $root (log: $log)"
+}
+
+# Print the root CA's path, creating the CA first if needed.
+ensure_ca() {
+    need_caddy
+    local root
+    root=$(root_cert)
+    [ -s "$root" ] || (with_caddy wait_ca)
+    printf '%s\n' "$root"
+}
+
+trust_ca() {
+    local root
+    wait_ca
+    root=$(root_cert)
+    caddy trust --address "$admin"
+    cksum <"$root" >"$trusted"
+}
+
+untrust_ca() {
+    need_caddy
+    local root
+    root=$(root_cert)
+    [ -s "$root" ] || die "no root CA to untrust at $root"
+    caddy untrust --cert "$root"
+    rm -f "$trusted"
+}
+
+trust_hint() {
+    local root
+    root=$(root_cert)
+    if [ -s "$root" ] && [ -f "$trusted" ] && [ "$(cksum <"$root")" = "$(cat "$trusted")" ]; then
+        return
+    fi
+    echo "devhost: certificates are not trusted yet; run 'devhost trust' to remove browser warnings" >&2
+}
+
+system_bundle() {
+    local f
+    for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt \
+        /etc/ssl/cert.pem /etc/ssl/ca-bundle.pem; do
+        if [ -s "$f" ]; then
+            printf '%s\n' "$f"
+            return
+        fi
+    done
+    return 1
+}
+
+shell_quote() {
+    local q="'\\''"
+    printf "'%s'" "${1//\'/$q}"
+}
+
+# NODE_EXTRA_CA_CERTS adds to Node's CAs. The others replace the system list,
+# so they point at a bundle of the system CAs plus Caddy's root.
+print_env() {
+    local root sys bundle var
+    root=$(ensure_ca)
+    printf 'export NODE_EXTRA_CA_CERTS=%s\n' "$(shell_quote "$root")"
+    if ! sys=$(system_bundle); then
+        echo "devhost: no system CA bundle found; only NODE_EXTRA_CA_CERTS is set" >&2
+        return
+    fi
+    bundle="$state/ca-bundle.pem"
+    cat "$sys" "$root" >"$bundle"
+    for var in SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE; do
+        printf 'export %s=%s\n' "$var" "$(shell_quote "$bundle")"
+    done
 }
 
 list_routes() {
@@ -124,6 +243,7 @@ set_route() {
     mv "$tmp" "$routes"
     sync_caddy
     printf 'https://%s -> %s\n' "$host" "$target"
+    trust_hint
 }
 
 rm_route() {
@@ -160,6 +280,7 @@ case "${1:-}" in
         [ -s "$routes" ] || die "no routes to start (try: devhost app 3000)"
         sync_caddy
         list_routes
+        trust_hint
         ;;
     stop)
         no_args "$@"
@@ -168,13 +289,22 @@ case "${1:-}" in
         ;;
     trust)
         no_args "$@"
-        # caddy trust fetches the root CA from the running instance.
-        [ -s "$routes" ] || die "add a route first (try: devhost app 3000)"
-        sync_caddy
-        caddy trust --address "$admin"
+        with_caddy trust_ca
+        ;;
+    untrust)
+        no_args "$@"
+        untrust_ca
+        ;;
+    ca)
+        no_args "$@"
+        ensure_ca
+        ;;
+    env)
+        no_args "$@"
+        print_env
         ;;
     -h | --help | help)
-        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+        awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
         ;;
     *)
         [ $# -eq 2 ] || die "usage: devhost <name> <port|addr>"

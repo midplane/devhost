@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# Stand-in for caddy in tests. Records each call in $FAKE_DIR/calls and keeps
-# "running" state in $FAKE_DIR/running. FAKE_RELOAD_ERROR / FAKE_START_ERROR
-# make those commands fail with the given message.
+# Stand-in for caddy in tests. Records each call in $FAKE_DIR/calls, keeps
+# "running" state in $FAKE_DIR/running and its CA under $FAKE_DIR/data.
+# FAKE_RELOAD_ERROR / FAKE_START_ERROR make those commands fail.
 set -euo pipefail
 echo "$*" >>"$FAKE_DIR/calls"
+ca="$FAKE_DIR/data/pki/authorities/local/root.crt"
 case "$1" in
+    environ)
+        echo "caddy.HomeDir=$HOME"
+        echo "caddy.AppDataDir=$FAKE_DIR/data"
+        ;;
     reload)
         if [ -n "${FAKE_RELOAD_ERROR:-}" ]; then
             echo "{\"level\":\"error\",\"msg\":\"$FAKE_RELOAD_ERROR\"}" >&2
@@ -16,15 +21,31 @@ case "$1" in
         fi
         ;;
     start)
-        if [ -n "${FAKE_START_ERROR:-}" ]; then
-            echo "{\"level\":\"error\",\"msg\":\"$FAKE_START_ERROR\"}" >&2
+        # Real caddy start leaves a process holding stdout/stderr open, so a
+        # caller capturing them with $(...) would hang. Fail loudly instead.
+        if [ -p /dev/stdout ] || [ -p /dev/stderr ]; then
+            echo "fake-caddy: start output must not go to a pipe" >&2
             exit 1
         fi
+        if [ -n "${FAKE_START_ERROR:-}" ]; then
+            echo "{\"level\":\"error\",\"msg\":\"$FAKE_START_ERROR\"}"
+            exit 1
+        fi
+        [ -f "$FAKE_DIR/running" ] && { echo "already running"; exit 1; }
+        cp "$3" "$FAKE_DIR/started-config"
         touch "$FAKE_DIR/running"
+        if [ ! -f "$ca" ]; then
+            mkdir -p "$(dirname "$ca")"
+            echo "FAKE ROOT $RANDOM" >"$ca"
+        fi
         ;;
     stop)
         [ -f "$FAKE_DIR/running" ] || exit 1
         rm -f "$FAKE_DIR/running"
         ;;
-    trust) echo "trusted" ;;
+    trust)
+        [ -f "$FAKE_DIR/running" ] || { echo "connection refused" >&2; exit 1; }
+        echo "trusted"
+        ;;
+    untrust) echo "untrusted" ;;
 esac

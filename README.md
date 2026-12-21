@@ -47,9 +47,12 @@ chmod +x ~/.local/bin/devhost
 Install Caddy's local root CA once so browsers trust `*.localhost` certs:
 
 ```sh
-devhost app 3000   # trust needs a running instance, so add a route first
 devhost trust
 ```
+
+Until you do, devhost reminds you after adding a route. For Firefox, install
+NSS's `certutil` first (`brew install nss`), because Firefox keeps its own
+certificate store.
 
 ## Usage
 
@@ -63,6 +66,9 @@ devhost rm api               # remove a route and reload Caddy
 devhost start                # start Caddy with saved routes
 devhost stop                 # stop Caddy
 devhost trust                # trust Caddy's local root CA (one-time)
+devhost untrust              # remove that trust again
+devhost ca                   # print the root CA certificate's path
+devhost env                  # print CA variables for Node, Python, curl...
 ```
 
 Re-running `devhost app 4000` updates the existing route in place.
@@ -97,12 +103,21 @@ REAL_CADDY=$(command -v caddy) tests/test.sh   # also validates the Caddyfile
 
 ## Node / Python / CLI trust
 
-Browsers trust Caddy's CA after `devhost trust`, but runtimes that ship their
-own CA bundle (like Node.js) may need:
+Browsers use the system trust store, so `devhost trust` is enough for them.
+Runtimes that ship their own CA list (Node.js, Python, curl and other
+OpenSSL-based tools) need environment variables; `devhost env` prints them:
 
 ```sh
-export NODE_EXTRA_CA_CERTS="$HOME/Library/Application Support/Caddy/pki/authorities/local/root.crt"
+eval "$(devhost env)"   # bash / zsh
+devhost env | source   # fish
 ```
+
+`NODE_EXTRA_CA_CERTS` points at Caddy's root certificate. `SSL_CERT_FILE`,
+`REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE` replace the system list rather than
+adding to it, so they point at a bundle of the system CAs plus Caddy's root,
+written to devhost's state directory.
+
+Caddy's output goes to `caddy.log` in the same directory.
 
 ## License
 
